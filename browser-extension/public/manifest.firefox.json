@@ -1,0 +1,16 @@
+{
+  "background": {
+    "scripts": ["background/index.js"],
+    "persistent": false
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ai-pr-reviewer@codemate.dev",
+      "strict_min_version": "109.0"
+    }
+  },
+  "sidebar_action": {
+    "default_panel": "sidepanel/index.html",
+    "default_title": "AI PR Reviewer"
+  }
+}

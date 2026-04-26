@@ -1,5 +1,5 @@
 """
-PairVoice Backend — FastAPI
+PairVoice + AI PR Reviewer Backend — FastAPI
 
 Endpoints:
   POST /vapi/webhook        — Vapi sends all events here
@@ -8,6 +8,10 @@ Endpoints:
   POST /index/url           — index a URL
   POST /index/file-update   — incremental re-index on file save
   GET  /health              — health check
+  POST /auth/token          — exchange GitHub token for JWT
+  POST /auth/refresh        — refresh JWT
+  POST /api/review          — AI-powered PR review
+  GET  /api/review/:id      — retrieve cached review
 """
 import asyncio
 import json
@@ -18,9 +22,9 @@ import shutil
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -29,6 +33,14 @@ from qdrant_service import count_points, delete_by_filter, ensure_collections, u
 from vapi_handler import dispatch
 from indexer import chunk_code, file_hash_scoped, index_file, index_file_scoped, index_repo, index_url, index_url_scoped
 from memory import add_turn, get_redis
+from auth import (
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    get_current_user,
+    verify_github_token,
+)
+from review import review_pr, ReviewResult
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -48,6 +60,12 @@ class HealthResponse(BaseModel):
     service: str
 
 
+class VapiConfigResponse(BaseModel):
+    assistant_id: str = ""
+    public_key: str = ""
+    configured: bool = False
+
+
 @app.on_event("startup")
 async def startup():
     ensure_collections()
@@ -57,6 +75,24 @@ async def startup():
 @app.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
     return HealthResponse(status="ok", service="pairvoice-backend")
+
+
+@app.get("/vapi/config", response_model=VapiConfigResponse)
+def get_vapi_config() -> VapiConfigResponse:
+    """Return browser-safe Vapi config values (never the private API key)."""
+    assistant_id = os.getenv("VAPI_ASSISTANT_ID", "").strip()
+    public_key = os.getenv("VAPI_PUBLIC_KEY", "").strip()
+    api_key = os.getenv("VAPI_API_KEY", "").strip()
+
+    if not public_key or public_key == api_key:
+        logging.warning("VAPI_PUBLIC_KEY is missing or misconfigured; browser SDK will not be auto-started.")
+        public_key = ""
+
+    return VapiConfigResponse(
+        assistant_id=assistant_id,
+        public_key=public_key,
+        configured=bool(assistant_id and public_key),
+    )
 
 
 # ── Vapi Webhook ──────────────────────────────────────────────────────────────
@@ -308,6 +344,169 @@ def process_tool_call(tool_call: dict[str, Any], user_id: str) -> dict[str, Any]
 
     add_turn(user_id, "tool", f"{tool_name}: {spoken[:200]}")
     return {"toolCallId": tool_call.get("id"), "result": spoken}
+
+
+# ── Auth endpoints ────────────────────────────────────────────────────────────
+
+class TokenRequest(BaseModel):
+    github_token: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+    github_login: str
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+@app.post("/auth/token", response_model=TokenResponse)
+def auth_token(req: TokenRequest) -> TokenResponse:
+    """
+    Exchange a GitHub personal access token for a backend JWT.
+    The GitHub token is verified once here; only JWTs are stored in the extension.
+    """
+    profile = verify_github_token(req.github_token)
+    user_id = str(profile["id"])
+    login = profile["login"]
+
+    # Cache the GitHub token server-side for PR fetching on behalf of the user
+    r = get_redis()
+    if r:
+        r.setex(f"pairvoice:gh_token:{user_id}", 86400 * 7, req.github_token)
+
+    return TokenResponse(
+        access_token=create_access_token(user_id, login),
+        refresh_token=create_refresh_token(user_id),
+        github_login=login,
+    )
+
+
+@app.post("/auth/refresh", response_model=TokenResponse)
+def auth_refresh(req: RefreshRequest) -> TokenResponse:
+    """Refresh an expired access token using a valid refresh token."""
+    payload = decode_token(req.refresh_token)
+    if payload.get("type") != "refresh":
+        raise HTTPException(status_code=401, detail="Not a refresh token")
+
+    user_id = payload["sub"]
+    login = payload.get("login", "")
+
+    return TokenResponse(
+        access_token=create_access_token(user_id, login),
+        refresh_token=create_refresh_token(user_id),
+        github_login=login,
+    )
+
+
+# ── PR Review endpoints ───────────────────────────────────────────────────────
+
+class ReviewRequest(BaseModel):
+    owner: str
+    repo: str
+    pr_number: int
+    diff: Optional[str] = None  # Optional: client can send diff directly
+    pr_title: Optional[str] = None
+    github_token: Optional[str] = None  # User's GitHub token for API calls
+
+
+class ReviewResponse(BaseModel):
+    review_id: str
+    summary: str
+    issues: list
+    suggestions: list[str]
+    test_cases: list[str]
+    score: int
+
+
+@app.post("/api/review", response_model=ReviewResponse)
+async def api_review(
+    req: ReviewRequest,
+    user: dict = Depends(get_current_user),
+) -> ReviewResponse:
+    """
+    Perform an AI code review on a GitHub PR.
+    Fetches the diff from GitHub API, sends to Gemini, returns structured results.
+    Rate-limited per user via Redis.
+    """
+    user_id = user["sub"]
+
+    # Simple rate limiting: max 10 reviews per hour per user
+    r = get_redis()
+    if r:
+        rate_key = f"pairvoice:rate:{user_id}:review"
+        count = r.incr(rate_key)
+        if count == 1:
+            r.expire(rate_key, 3600)
+        if count > 10:
+            raise HTTPException(status_code=429, detail="Rate limit: 10 reviews per hour")
+
+    # Use provided GitHub token, or fall back to cached token in Redis
+    gh_token = req.github_token
+    if not gh_token and r:
+        gh_token = r.get(f"pairvoice:gh_token:{user_id}")
+
+    # Pass github_token to review_pr for GitHub API calls
+    review_id = uuid.uuid4().hex
+
+    try:
+        result: ReviewResult = await asyncio.to_thread(
+            review_pr,
+            req.owner,
+            req.repo,
+            req.pr_number,
+            diff_override=req.diff,
+            pr_title=req.pr_title,
+            github_token=gh_token,
+        )
+    except RuntimeError as exc:
+        logging.error("Review failed for %s/%s#%d: %s", req.owner, req.repo, req.pr_number, exc)
+        raise HTTPException(status_code=502, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Cache result for retrieval
+    if r:
+        r.setex(
+            f"pairvoice:review:{review_id}",
+            3600,
+            result.model_dump_json(),
+        )
+
+    logging.info(
+        "Review %s completed for %s/%s#%d — score=%d issues=%d",
+        review_id, req.owner, req.repo, req.pr_number, result.score, len(result.issues),
+    )
+
+    return ReviewResponse(
+        review_id=review_id,
+        summary=result.summary,
+        issues=[i.model_dump() for i in result.issues],
+        suggestions=result.suggestions,
+        test_cases=result.test_cases,
+        score=result.score,
+    )
+
+
+@app.get("/api/review/{review_id}", response_model=ReviewResponse)
+def get_review(
+    review_id: str,
+    user: dict = Depends(get_current_user),
+) -> ReviewResponse:
+    """Retrieve a previously computed review from cache."""
+    r = get_redis()
+    if not r:
+        raise HTTPException(status_code=503, detail="Cache unavailable")
+
+    cached = r.get(f"pairvoice:review:{review_id}")
+    if not cached:
+        raise HTTPException(status_code=404, detail="Review not found or expired")
+
+    data = json.loads(cached)
+    return ReviewResponse(review_id=review_id, **data)
 
 
 if __name__ == "__main__":

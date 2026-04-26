@@ -232,8 +232,6 @@ def create_assistant():
     api_key = os.getenv("VAPI_API_KEY")
     webhook = os.getenv("VAPI_WEBHOOK_URL")
     assistant_name = os.getenv("VAPI_ASSISTANT_NAME", "PairVoice Assistant")
-    description = "Voice-native PairVoice assistant for Vapi.ai"
-    first_message_mode = os.getenv("VAPI_FIRST_MESSAGE_MODE", "disabled")
     first_message = os.getenv("VAPI_FIRST_MESSAGE", "PairVoice is ready.")
     max_tokens = int(os.getenv("VAPI_MAX_TOKENS", "512"))
     speech_model = os.getenv("VAPI_SPEECH_MODEL", "gpt-4o-mini")
@@ -241,17 +239,32 @@ def create_assistant():
     if not api_key or not webhook:
         raise RuntimeError("VAPI_API_KEY and VAPI_WEBHOOK_URL must be set in .env.")
 
+    # Modern Vapi Assistant API payload
     payload = {
         "name": assistant_name,
-        "description": description,
-        "webhook_url": webhook,
-        "tools": TOOLS,
-        "system_prompt": SYSTEM_PROMPT,
-        "first_message_mode": first_message_mode,
-        "first_message": first_message,
-        "speech_model": speech_model,
-        "max_tokens": max_tokens,
-        "language": "en"
+        "firstMessage": first_message,
+        "serverUrl": webhook,
+        "model": {
+            "provider": "openai",
+            "model": speech_model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": SYSTEM_PROMPT.strip()
+                }
+            ],
+            "tools": TOOLS,
+            "maxTokens": max_tokens,
+        },
+        "voice": {
+            "provider": "vapi",
+            "voiceId": "Emma"
+        },
+        "transcriber": {
+            "provider": "deepgram",
+            "model": "nova-2",
+            "language": "en"
+        }
     }
 
     headers = {
@@ -261,6 +274,8 @@ def create_assistant():
 
     with httpx.Client(timeout=15) as client:
         response = client.post("https://api.vapi.ai/assistant", headers=headers, json=payload)
+        if response.status_code != 200:
+            print(f"Error from Vapi: {response.status_code} - {response.text}")
         response.raise_for_status()
         data = response.json()
 

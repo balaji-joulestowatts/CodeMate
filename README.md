@@ -34,11 +34,15 @@
 
 ```bash
 cd backend
-cp .env
+# If needed, create backend/.env from your own template/values.
+# Add a stable JWT secret once (prevents auth 401s after backend restarts).
+echo "JWT_SECRET=$(openssl rand -hex 32)" >> .env
+python3 -m venv ../.venv
+source ../.venv/bin/activate
 pip install -r requirements.txt
 
 # Start the server
-python3 -m uvicorn main:app --port 8000
+python -m uvicorn main:app --port 8000
 # → Running at http://localhost:8000
 ```
 

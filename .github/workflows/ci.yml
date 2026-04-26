@@ -1,0 +1,111 @@
+name: CI/CD — AI PR Reviewer Extension
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+jobs:
+  backend-test:
+    name: Backend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - run: pip install -r requirements.txt
+
+      - name: Type check
+        run: python -m py_compile auth.py review.py main.py
+
+  extension-build:
+    name: Extension
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: browser-extension
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: browser-extension/package-lock.json
+
+      - run: npm ci
+
+      - name: Type check
+        run: npm run type-check
+
+      - name: Generate icons
+        run: npm run generate-icons
+
+      - name: Build Chrome
+        run: npm run build:chrome
+        env:
+          BACKEND_URL: https://api.example.com
+
+      - name: Build Firefox
+        run: npm run build:firefox
+        env:
+          BACKEND_URL: https://api.example.com
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Package Chrome
+        run: npm run package:chrome
+
+      - name: Package Firefox
+        run: npm run package:firefox
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chrome-extension
+          path: browser-extension/dist/chrome-extension-*.zip
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firefox-extension
+          path: browser-extension/dist/firefox-extension-*.zip
+          retention-days: 30
+
+  e2e:
+    name: E2E Tests
+    needs: extension-build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: browser-extension
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: browser-extension/package-lock.json
+
+      - run: npm ci
+      - run: npm run generate-icons
+      - run: npm run build:chrome
+        env:
+          BACKEND_URL: https://api.example.com
+
+      - name: Install Playwright browsers
+        run: npx playwright install chromium --with-deps
+
+      - name: Run E2E tests
+        run: npm run test:e2e
